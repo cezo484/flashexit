@@ -44,6 +44,18 @@ contract FlashExitExecutor is AbstractCallback, IUnlockCallback {
     /// @notice user => token => deposited amount available for exits.
     mapping(address => mapping(address => uint256)) public deposits;
 
+    uint256 private _lock;
+
+    /// @dev Guards the balance-delta deposit accounting and the exit path
+    ///      against token-hook reentrancy. unlockCallback stays unguarded:
+    ///      the PoolManager calls it while executeExit holds the lock.
+    modifier nonReentrant() {
+        if (_lock != 0) revert TransferFailed();
+        _lock = 1;
+        _;
+        _lock = 0;
+    }
+
     event Deposited(address indexed user, address indexed token, uint256 amount);
     event Withdrawn(address indexed user, address indexed token, uint256 amount);
     event ExitExecuted(
@@ -59,6 +71,9 @@ contract FlashExitExecutor is AbstractCallback, IUnlockCallback {
     error InsufficientDeposit();
     error Slippage();
     error ZeroAmount();
+    // TransferFailed is inherited from AbstractPayer.
+    error BadExit();
+    error BadDelta();
 
     constructor(IPayable callbackProxy_, address callbackSender_, IPoolManager poolManager_)
         payable
@@ -67,20 +82,45 @@ contract FlashExitExecutor is AbstractCallback, IUnlockCallback {
         poolManager = poolManager_;
     }
 
-    /// @notice Deposits tokens that a future exit may sell.
-    function deposit(address token, uint256 amount) external {
+    /// @notice Deposits tokens that a future exit may sell. Credits the
+    ///         amount actually received, so fee-on-transfer tokens cannot
+    ///         inflate the deposit ledger beyond the contract balance.
+    function deposit(address token, uint256 amount) external nonReentrant {
         if (amount == 0) revert ZeroAmount();
-        IERC20Minimal(token).transferFrom(msg.sender, address(this), amount);
-        deposits[msg.sender][token] += amount;
-        emit Deposited(msg.sender, token, amount);
+        if (token == address(0)) revert BadExit();
+        uint256 balanceBefore = IERC20Minimal(token).balanceOf(address(this));
+        _safeTransferFrom(token, msg.sender, address(this), amount);
+        uint256 received = IERC20Minimal(token).balanceOf(address(this)) - balanceBefore;
+        if (received == 0) revert TransferFailed();
+        deposits[msg.sender][token] += received;
+        emit Deposited(msg.sender, token, received);
     }
 
     /// @notice Withdraws unspent deposits.
-    function withdraw(address token, uint256 amount) external {
+    function withdraw(address token, uint256 amount) external nonReentrant {
+        if (amount == 0) revert ZeroAmount();
+        if (token == address(0)) revert BadExit();
         if (deposits[msg.sender][token] < amount) revert InsufficientDeposit();
         deposits[msg.sender][token] -= amount;
-        IERC20Minimal(token).transfer(msg.sender, amount);
+        _safeTransfer(token, msg.sender, amount);
         emit Withdrawn(msg.sender, token, amount);
+    }
+
+    function _safeTransfer(address token, address to, uint256 amount) internal {
+        (bool ok, bytes memory ret) =
+            token.call(abi.encodeWithSelector(IERC20Minimal.transfer.selector, to, amount));
+        if (!ok || (ret.length != 0 && (ret.length != 32 || !abi.decode(ret, (bool))))) {
+            revert TransferFailed();
+        }
+    }
+
+    function _safeTransferFrom(address token, address from, address to, uint256 amount) internal {
+        (bool ok, bytes memory ret) = token.call(
+            abi.encodeWithSelector(IERC20Minimal.transferFrom.selector, from, to, amount)
+        );
+        if (!ok || (ret.length != 0 && (ret.length != 32 || !abi.decode(ret, (bool))))) {
+            revert TransferFailed();
+        }
     }
 
     /// @notice Settles outstanding callback debt from this contract's own balance.
@@ -100,7 +140,11 @@ contract FlashExitExecutor is AbstractCallback, IUnlockCallback {
         uint24 fee,
         int24 tickSpacing,
         address owner_
-    ) external onlyServiceProvider onlyCallbackSender(reactive_) {
+    ) external nonReentrant onlyServiceProvider onlyCallbackSender(reactive_) {
+        if (amountIn == 0) revert ZeroAmount();
+        if (tokenIn == address(0) || tokenOut == address(0) || tokenIn == tokenOut) {
+            revert BadExit();
+        }
         if (deposits[owner_][tokenIn] < amountIn) revert InsufficientDeposit();
         deposits[owner_][tokenIn] -= amountIn;
 
@@ -118,8 +162,14 @@ contract FlashExitExecutor is AbstractCallback, IUnlockCallback {
                 })
             )
         );
-        uint256 amountOut = abi.decode(result, (uint256));
-        emit ExitExecuted(orderId, owner_, tokenIn, tokenOut, amountIn, amountOut);
+        (uint256 amountOut, uint256 amountInUsed) = abi.decode(result, (uint256, uint256));
+        // A swap that cannot absorb the full input (thin liquidity) leaves
+        // the unspent remainder in this contract; credit it back instead of
+        // stranding it outside the deposit ledger.
+        if (amountInUsed < amountIn) {
+            deposits[owner_][tokenIn] += amountIn - amountInUsed;
+        }
+        emit ExitExecuted(orderId, owner_, tokenIn, tokenOut, amountInUsed, amountOut);
     }
 
     /// @notice Uniswap v4 unlock callback: performs the exact-input swap, settles
@@ -127,10 +177,14 @@ contract FlashExitExecutor is AbstractCallback, IUnlockCallback {
     function unlockCallback(bytes calldata data) external returns (bytes memory) {
         if (msg.sender != address(poolManager)) revert NotPoolManager();
         (, ExitParams memory params) = abi.decode(data, (uint256, ExitParams));
-        return abi.encode(_swapAndSettle(params));
+        (uint256 amountOut, uint256 amountInUsed) = _swapAndSettle(params);
+        return abi.encode(amountOut, amountInUsed);
     }
 
-    function _swapAndSettle(ExitParams memory params) internal returns (uint256 amountOut) {
+    function _swapAndSettle(ExitParams memory params)
+        internal
+        returns (uint256 amountOut, uint256 amountInUsed)
+    {
         (Currency currency0, Currency currency1) = params.tokenIn < params.tokenOut
             ? (Currency.wrap(params.tokenIn), Currency.wrap(params.tokenOut))
             : (Currency.wrap(params.tokenOut), Currency.wrap(params.tokenIn));
@@ -156,15 +210,17 @@ contract FlashExitExecutor is AbstractCallback, IUnlockCallback {
 
         int128 deltaIn = zeroForOne ? delta.amount0() : delta.amount1();
         int128 deltaOut = zeroForOne ? delta.amount1() : delta.amount0();
+        if (deltaIn >= 0) revert BadDelta();
         if (deltaOut <= 0 || uint128(deltaOut) < params.minOut) revert Slippage();
         amountOut = uint128(deltaOut);
+        amountInUsed = uint256(-int256(deltaIn));
 
         Currency currencyIn = zeroForOne ? currency0 : currency1;
         Currency currencyOut = zeroForOne ? currency1 : currency0;
 
         // Settle the input side: sync, pay, settle.
         poolManager.sync(currencyIn);
-        IERC20Minimal(params.tokenIn).transfer(address(poolManager), uint128(-deltaIn));
+        _safeTransfer(params.tokenIn, address(poolManager), amountInUsed);
         poolManager.settle();
 
         // Send the output straight to the order owner.

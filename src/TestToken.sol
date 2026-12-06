@@ -16,6 +16,7 @@ contract TestToken {
 
     error InsufficientBalance();
     error InsufficientAllowance();
+    error ZeroAddress();
 
     constructor(string memory name_, string memory symbol_) {
         name = name_;
@@ -23,6 +24,7 @@ contract TestToken {
     }
 
     function mint(address to, uint256 amount) external {
+        if (to == address(0)) revert ZeroAddress();
         totalSupply += amount;
         balanceOf[to] += amount;
         emit Transfer(address(0), to, amount);
@@ -48,6 +50,7 @@ contract TestToken {
     }
 
     function _move(address from, address to, uint256 amount) internal {
+        if (to == address(0)) revert ZeroAddress();
         if (balanceOf[from] < amount) revert InsufficientBalance();
         balanceOf[from] -= amount;
         balanceOf[to] += amount;

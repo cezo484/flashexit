@@ -52,11 +52,19 @@ contract FlashExitReactive is AbstractReactive {
         uint256 createdAt;
     }
 
+    /// @notice Upper bound on orders examined per react() call. Without a
+    ///         bound, anyone could grow a pool's order list until react()
+    ///         runs out of gas and no order on that pool ever fires.
+    uint256 public constant MAX_ORDERS_PER_REACT = 50;
+
     uint256 public nextOrderId;
     mapping(uint256 => Order) public orders;
     mapping(bytes32 => uint256[]) public poolOrders;
     mapping(bytes32 => bool) public subscribedPools;
     mapping(bytes32 => uint256) public lastSqrtPriceX96;
+    /// @notice Round-robin cursor per pool so bounded react() passes still
+    ///         cover every order over successive swap events.
+    mapping(bytes32 => uint256) public poolCursor;
 
     event OrderCreated(
         uint256 indexed orderId,
@@ -75,6 +83,7 @@ contract FlashExitReactive is AbstractReactive {
     error BadOrder();
     error NotOrderOwner();
     error OrderNotActive();
+    error ZeroAddress();
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert NotOwner();
@@ -82,6 +91,9 @@ contract FlashExitReactive is AbstractReactive {
     }
 
     constructor(address executor_, address originPoolManager_) payable {
+        // executor_ may be zero at deploy time (wired later via setExecutor),
+        // but the origin PoolManager is immutable, so it must be real.
+        if (originPoolManager_ == address(0)) revert ZeroAddress();
         owner = msg.sender;
         executor = executor_;
         originPoolManager = originPoolManager_;
@@ -91,6 +103,7 @@ contract FlashExitReactive is AbstractReactive {
     /// @dev Deploy order: reactive contract first, executor second (it needs the
     ///      reactive contract's address), then this setter wires them together.
     function setExecutor(address executor_) external onlyOwner {
+        if (executor_ == address(0)) revert ZeroAddress();
         executor = executor_;
         emit ExecutorSet(executor_);
     }
@@ -122,6 +135,7 @@ contract FlashExitReactive is AbstractReactive {
         if (
             tokenIn == address(0) || tokenOut == address(0) || tokenIn == tokenOut
                 || amountIn == 0 || triggerSqrtPriceX96 == 0 || deadline <= block.timestamp
+                || tickSpacing <= 0
         ) revert BadOrder();
 
         orderId = nextOrderId++;
@@ -159,6 +173,10 @@ contract FlashExitReactive is AbstractReactive {
 
     /// @notice Cancels an active order. Only the order owner or the contract owner.
     function cancelOrder(uint256 orderId) external {
+        // A never-created id reads as a default Active order owned by
+        // address(0); reject it instead of letting the contract owner
+        // "cancel" a phantom order.
+        if (orderId >= nextOrderId) revert BadOrder();
         Order storage order = orders[orderId];
         if (order.status != Status.Active) revert OrderNotActive();
         if (msg.sender != order.owner && msg.sender != owner) revert NotOrderOwner();
@@ -189,8 +207,13 @@ contract FlashExitReactive is AbstractReactive {
         lastSqrtPriceX96[poolId] = sqrtPriceX96;
 
         uint256[] storage ids = poolOrders[poolId];
-        for (uint256 i = 0; i < ids.length; i++) {
-            uint256 orderId = ids[i];
+        uint256 total = ids.length;
+        if (total == 0) return;
+        uint256 start = poolCursor[poolId] % total;
+        uint256 limit = total < MAX_ORDERS_PER_REACT ? total : MAX_ORDERS_PER_REACT;
+        poolCursor[poolId] = (start + limit) % total;
+        for (uint256 n = 0; n < limit; n++) {
+            uint256 orderId = ids[(start + n) % total];
             Order storage order = orders[orderId];
             if (order.status != Status.Active) continue;
             if (block.timestamp > order.deadline) {
