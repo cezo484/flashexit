@@ -1,0 +1,8 @@
+# Secrets: never commit deployer keys or env files holding them.
+.deployer-key
+.env*
+*.key
+
+# Foundry build artifacts
+cache/
+out/
