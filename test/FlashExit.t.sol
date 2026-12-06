@@ -360,6 +360,36 @@ contract FlashExitTest is ReactiveTest, Deployers {
         executor.withdraw(address(token1), 1);
     }
 
+    function testCancelNonexistentOrderReverts() public {
+        vm.expectRevert(FlashExitReactive.BadOrder.selector);
+        rc.cancelOrder(999);
+    }
+
+    function testSetExecutorZeroReverts() public {
+        vm.expectRevert(FlashExitReactive.ZeroAddress.selector);
+        rc.setExecutor(address(0));
+    }
+
+    function testDepositFalseReturnTokenReverts() public {
+        FalseReturnToken bad = new FalseReturnToken();
+        vm.prank(user);
+        vm.expectRevert(bytes4(keccak256("TransferFailed()")));
+        executor.deposit(address(bad), 100 ether);
+        assertEq(executor.deposits(user, address(bad)), 0);
+    }
+
+    function testDepositFeeTokenCreditsReceivedOnly() public {
+        FeeToken fee = new FeeToken();
+        fee.mint(user, 1000 ether);
+        vm.prank(user);
+        fee.approve(address(executor), type(uint256).max);
+        vm.prank(user);
+        executor.deposit(address(fee), 1000 ether);
+        // 10% transfer fee: only 900 ether may be credited.
+        assertEq(executor.deposits(user, address(fee)), 900 ether);
+        assertEq(fee.balanceOf(address(executor)), 900 ether);
+    }
+
     function testMinOutProtectsUser() public {
         // minOut above what the swap can deliver: the callback must fail and
         // the deposit must stay put (the whole callback reverts).
@@ -389,5 +419,50 @@ contract FlashExitTest is ReactiveTest, Deployers {
         assertEq(results.length, 1);
         assertFalse(results[0].success, "callback must fail on slippage");
         assertEq(executor.deposits(user, address(token0)), ORDER_AMOUNT, "deposit must survive a failed callback");
+    }
+}
+
+/// @notice ERC20 whose transferFrom reports failure by returning false
+///         instead of reverting. Deposits of it must revert, not credit.
+contract FalseReturnToken {
+    function balanceOf(address) external pure returns (uint256) {
+        return 0;
+    }
+
+    function transfer(address, uint256) external pure returns (bool) {
+        return false;
+    }
+
+    function transferFrom(address, address, uint256) external pure returns (bool) {
+        return false;
+    }
+}
+
+/// @notice ERC20 that burns 10% of every transferFrom. Deposits must be
+///         credited with the received amount only.
+contract FeeToken {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+
+    function approve(address spender, uint256 amount) external returns (bool) {
+        allowance[msg.sender][spender] = amount;
+        return true;
+    }
+
+    function transfer(address to, uint256 amount) external returns (bool) {
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        allowance[from][msg.sender] -= amount;
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount - amount / 10;
+        return true;
     }
 }
