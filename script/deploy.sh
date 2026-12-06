@@ -23,15 +23,30 @@ UNI_PROXY="0x775c9B990ADe401060B78D0e98684eEf8d2466C1" # verified live 2026-11-2
 mkdir -p deployments
 DEPLOYER="$(cast wallet address --private-key "$DEPLOYER_KEY")"
 echo "Deployer: $DEPLOYER"
+# The Foundry scripts read the key from PRIVATE_KEY (vm.envUint), so forge
+# script steps need no --private-key flag: the key stays out of argv and
+# out of the tee'd deployment logs.
+export PRIVATE_KEY="$DEPLOYER_KEY"
 
 step="${1:-all}"
-run() { echo "--- $*"; "$@"; }
+# Echo the command with any --private-key value redacted: the echo lands in
+# tee'd logs, and a logged key is a leaked key.
+run() {
+  local shown=() redact_next=0 arg
+  for arg in "$@"; do
+    if [[ $redact_next == 1 ]]; then shown+=("REDACTED"); redact_next=0; continue; fi
+    shown+=("$arg")
+    [[ "$arg" == "--private-key" ]] && redact_next=1
+  done
+  echo "--- ${shown[*]}"
+  "$@"
+}
 
 case "$step" in
 base)
   echo "== Base Sepolia: tokens =="
   run forge script script/DeployTokens.s.sol --rpc-url "$BASE_RPC" --broadcast \
-    --private-key "$DEPLOYER_KEY" 2>&1 | tee deployments/base-tokens.log
+    2>&1 | tee deployments/base-tokens.log
   echo "Fill in TOKEN0/TOKEN1 from the log, then re-run with those set:"
   echo "  TOKEN0=0x... TOKEN1=0x... ./script/deploy.sh base-pool"
   ;;
@@ -40,12 +55,12 @@ base-pool)
   echo "== Base Sepolia: pool =="
   TOKEN0="$TOKEN0" TOKEN1="$TOKEN1" POOL_MANAGER="$BASE_PM" \
     forge script script/SetupPool.s.sol --rpc-url "$BASE_RPC" --broadcast \
-    --private-key "$DEPLOYER_KEY" 2>&1 | tee deployments/base-pool.log
+    2>&1 | tee deployments/base-pool.log
   ;;
 uni)
   echo "== Unichain Sepolia: tokens =="
   run forge script script/DeployTokens.s.sol --rpc-url "$UNI_RPC" --broadcast \
-    --private-key "$DEPLOYER_KEY" 2>&1 | tee deployments/uni-tokens.log
+    2>&1 | tee deployments/uni-tokens.log
   echo "Fill in TOKEN0/TOKEN1 from the log, then run:"
   echo "  TOKEN0=0x... TOKEN1=0x... ./script/deploy.sh uni-pool"
   ;;
@@ -54,7 +69,7 @@ uni-pool)
   echo "== Unichain Sepolia: pool =="
   TOKEN0="$TOKEN0" TOKEN1="$TOKEN1" POOL_MANAGER="$UNI_PM" \
     forge script script/SetupPool.s.sol --rpc-url "$UNI_RPC" --broadcast \
-    --private-key "$DEPLOYER_KEY" 2>&1 | tee deployments/uni-pool.log
+    2>&1 | tee deployments/uni-pool.log
   ;;
 lasna)
   echo "== Lasna: reactive contract (forge create; constructor subscribes on orders only) =="
@@ -70,7 +85,7 @@ executor)
   echo "== Unichain Sepolia: executor =="
   REACTIVE_ADDR="$RC_ADDR" CALLBACK_PROXY="$UNI_PROXY" POOL_MANAGER="$UNI_PM" \
     forge script script/DeployExecutor.s.sol --rpc-url "$UNI_RPC" --broadcast \
-    --private-key "$DEPLOYER_KEY" 2>&1 | tee deployments/uni-executor.log
+    2>&1 | tee deployments/uni-executor.log
   ;;
 wire)
   : "${RC_ADDR:?set RC_ADDR}"; : "${EXECUTOR:?set EXECUTOR}"
@@ -101,7 +116,7 @@ trigger)
   POOL_MANAGER="$BASE_PM" SWAP_ROUTER="$BASE_SWAP_ROUTER" \
     TOKEN0="$BASE_TOKEN0" TOKEN1="$BASE_TOKEN1" AMOUNT="$AMOUNT" \
     forge script script/TriggerSwap.s.sol --rpc-url "$BASE_RPC" --broadcast \
-    --private-key "$DEPLOYER_KEY" 2>&1 | tee deployments/trigger.log
+    2>&1 | tee deployments/trigger.log
   ;;
 *)
   echo "Unknown step: $step (base|base-pool|uni|uni-pool|lasna|executor|wire|trigger)"
